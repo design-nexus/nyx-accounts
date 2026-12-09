@@ -121,15 +121,15 @@ impl Daemon {
         Ok(())
     }
     fn cancel(&self, id: &str) {
-        if let Some(job) = self.jobs.lock().unwrap().remove(id) {
+        if let Some(job) = self.jobs.lock().unwrap_or_else(|e| e.into_inner()).remove(id) {
             job.abort();
         }
     }
     fn get(&self, id: &str) -> Result<Account> {
-        self.store.lock().unwrap().get(id)
+        self.store.lock().unwrap_or_else(|e| e.into_inner()).get(id)
     }
     fn save(&self, account: &Account) -> Result<()> {
-        self.store.lock().unwrap().save(account)
+        self.store.lock().unwrap_or_else(|e| e.into_inner()).save(account)
     }
     fn authorized(
         &self,
@@ -274,10 +274,38 @@ impl Daemon {
         Ok(path_string)
     }
 }
+fn prepare_configuration_update(
+    account: &mut Account,
+    previous: &Account,
+) -> zbus::fdo::Result<(bool, bool)> {
+    if account.provider != previous.provider {
+        return Err(zbus::fdo::Error::InvalidArgs(
+            "Provider cannot be changed".into(),
+        ));
+    }
+    let client_changed = account.client_id != previous.client_id;
+    let endpoints_changed = account.endpoints != previous.endpoints;
+    let auth_changed = client_changed || endpoints_changed || account.enabled != previous.enabled;
+    account.provider_user_id = previous.provider_user_id.clone();
+    account.identity = previous.identity.clone();
+    account.legacy_id = previous.legacy_id.clone();
+    account.error = previous.error.clone();
+    account.status = if client_changed
+        || endpoints_changed
+        || (auth_changed && previous.status == "authorizing")
+        || !account.enabled.is_subset(&previous.enabled)
+    {
+        "needs_sign_in".into()
+    } else {
+        previous.status.clone()
+    };
+    Ok((client_changed, auth_changed))
+}
+
 #[zbus::interface(name = "io.github.design_nexus.nyx.Accounts1")]
 impl Daemon {
     async fn list_accounts(&self) -> zbus::fdo::Result<String> {
-        let accounts = self.store.lock().unwrap().list().map_err(safe_error)?;
+        let accounts = self.store.lock().unwrap_or_else(|e| e.into_inner()).list().map_err(safe_error)?;
         serde_json::to_string(&accounts).map_err(safe_error)
     }
     async fn register(
@@ -306,33 +334,15 @@ impl Daemon {
         let _guard = self.refresh.lock().await;
         let mut account: Account = serde_json::from_str(metadata).map_err(safe_error)?;
         let previous = self.get(&account.id).map_err(safe_error)?;
-        let client_changed = account.client_id != previous.client_id;
-        let auth_changed = client_changed || account.enabled != previous.enabled;
+        let (client_changed, auth_changed) = prepare_configuration_update(&mut account, &previous)?;
         if auth_changed {
             self.cancel(&account.id);
         }
-        account.provider_user_id = previous.provider_user_id.clone();
-        account.identity = previous.identity.clone();
-        account.legacy_id = previous.legacy_id.clone();
         if client_changed {
             store::save_secret(&account.id, &Credentials::empty())
                 .await
                 .map_err(safe_error)?;
         }
-        if account.provider != previous.provider {
-            return Err(zbus::fdo::Error::InvalidArgs(
-                "Provider cannot be changed".into(),
-            ));
-        }
-        account.error = previous.error.clone();
-        account.status = if client_changed
-            || (auth_changed && previous.status == "authorizing")
-            || !account.enabled.is_subset(&previous.enabled)
-        {
-            "needs_sign_in".into()
-        } else {
-            previous.status
-        };
         self.save(&account).map_err(safe_error)
     }
     async fn check_account(
@@ -499,7 +509,7 @@ impl Daemon {
                 let _ = daemon.save(&account);
             }
         });
-        self.jobs.lock().unwrap().insert(id.into(), job);
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(id.into(), job);
         Ok(url)
     }
     async fn cancel_authorization(
@@ -510,7 +520,7 @@ impl Daemon {
     ) -> zbus::fdo::Result<()> {
         self.manager(connection, &header).await?;
         let _guard = self.refresh.lock().await;
-        if let Some(job) = self.jobs.lock().unwrap().remove(id) {
+        if let Some(job) = self.jobs.lock().unwrap_or_else(|e| e.into_inner()).remove(id) {
             job.abort();
         }
         if let Ok(mut account) = self.get(id) {
@@ -535,6 +545,48 @@ impl Daemon {
         account.status = "removing".into();
         self.save(&account).map_err(safe_error)?;
         store::delete_secret(id).await.map_err(safe_error)?;
-        self.store.lock().unwrap().remove(id).map_err(safe_error)
+        self.store.lock().unwrap_or_else(|e| e.into_inner()).remove(id).map_err(safe_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn sample_account(provider: &str, client_id: Option<&str>) -> Account {
+        Account {
+            id: "acc-1".into(),
+            provider: provider.into(),
+            identity: "user@example.com".into(),
+            label: "Work".into(),
+            enabled: BTreeSet::from([Service::Mail]),
+            status: "connected".into(),
+            client_id: client_id.map(str::to_owned),
+            endpoints: BTreeMap::new(),
+            legacy_id: None,
+            error: None,
+            provider_user_id: Some("uid-1".into()),
+        }
+    }
+
+    #[test]
+    fn provider_change_is_rejected_before_client_change() {
+        let previous = sample_account("google", Some("client-a"));
+        let mut next = sample_account("nextcloud", Some("client-b"));
+        let err = prepare_configuration_update(&mut next, &previous).unwrap_err();
+        assert!(matches!(err, zbus::fdo::Error::InvalidArgs(_)));
+        assert_eq!(next.status, "connected");
+    }
+
+    #[test]
+    fn client_change_marks_needs_sign_in() {
+        let previous = sample_account("google", Some("client-a"));
+        let mut next = sample_account("google", Some("client-b"));
+        let (client_changed, auth_changed) =
+            prepare_configuration_update(&mut next, &previous).unwrap();
+        assert!(client_changed);
+        assert!(auth_changed);
+        assert_eq!(next.status, "needs_sign_in");
     }
 }
