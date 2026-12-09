@@ -203,7 +203,14 @@ impl Daemon {
                     let _guard = daemon.refresh.lock().await;
                     let current = daemon.get(&id)?;
                     anyhow::ensure!(current.status != "removing", "Account is being removed");
-                    store::save_secret(&id, &credentials).await?;
+                    if let Err(e) = store::save_secret(&id, &credentials).await {
+                        let reply = serde_json::json!({"ok": false, "error": format!("{e:#}")});
+                        let _ = stream
+                            .get_mut()
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await;
+                        return Err(e);
+                    }
                     let mut account = daemon.get(&id)?;
                     account.status = if credentials.password.is_empty() {
                         "needs_sign_in"

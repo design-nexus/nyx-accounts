@@ -95,10 +95,14 @@ impl Client {
         stream.write_all(&bytes)?;
         let mut reply = String::new();
         BufReader::new(stream).read_line(&mut reply)?;
-        anyhow::ensure!(
-            reply.contains("\"ok\":true"),
-            "Credential save failed; unlock the keyring and retry"
-        );
+        let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap_or_default();
+        if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            let reason = parsed
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Credential save failed");
+            anyhow::bail!("{reason}");
+        }
         Ok(())
     }
     pub fn report_auth_failure(&self, id: &str, service: crate::model::Service) -> Result<()> {

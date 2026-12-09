@@ -75,7 +75,7 @@ pub async fn save_secret(id: &str, value: &Credentials) -> Result<()> {
             attributes(id),
             &bytes,
             true,
-            "application/json",
+            "application/octet-stream",
         )
         .await?;
     Ok(())
